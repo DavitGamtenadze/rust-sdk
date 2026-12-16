@@ -10,8 +10,8 @@ use super::{
 use crate::{
     RoleServer, Service,
     model::{
-        ClientNotification, ClientRequest, ListPromptsResult, ListToolsResult, ProtocolVersion,
-        ServerCapabilities, ServerResult,
+        ClientNotification, ClientRequest, ErrorCode, ListPromptsResult, ListToolsResult,
+        ProtocolVersion, ServerCapabilities, ServerResult,
     },
     service::NotificationContext,
 };
@@ -178,15 +178,48 @@ where
             }
             ClientRequest::ListToolsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
-                reject_cursor(request.params.as_ref())?;
-                let tools = self.tool_router.list_all();
-                shape_result_for_protocol_version(
-                    Ok(ServerResult::ListToolsResult(ListToolsResult {
-                        tools,
-                        ..Default::default()
-                    })),
-                    protocol_version.as_ref(),
-                )
+                let routed = self.tool_router.list_all();
+                if !self.tool_router.transparent_when_not_found {
+                    reject_cursor(request.params.as_ref())?;
+                    return shape_result_for_protocol_version(
+                        Ok(ServerResult::ListToolsResult(ListToolsResult {
+                            tools: routed,
+                            ..Default::default()
+                        })),
+                        protocol_version.as_ref(),
+                    );
+                }
+                // A call the router has no route for goes to the wrapped handler, so
+                // its tools are listed too. The routed ones lead the first page; any
+                // cursor is the handler's.
+                let params = request.params.clone();
+                let first_page = params.as_ref().is_none_or(|params| params.cursor.is_none());
+                let result = match self
+                    .service
+                    .handle_request(ClientRequest::ListToolsRequest(request), context)
+                    .await
+                {
+                    Ok(ServerResult::ListToolsResult(mut result)) => {
+                        // A routed name is called on the router, never on the handler.
+                        result
+                            .tools
+                            .retain(|tool| !self.tool_router.map.contains_key(tool.name.as_ref()));
+                        if first_page {
+                            result.tools.splice(0..0, routed);
+                        }
+                        Ok(ServerResult::ListToolsResult(result))
+                    }
+                    Err(error) if error.code == ErrorCode::METHOD_NOT_FOUND => {
+                        reject_cursor(params.as_ref()).map(|()| {
+                            ServerResult::ListToolsResult(ListToolsResult {
+                                tools: routed,
+                                ..Default::default()
+                            })
+                        })
+                    }
+                    other => other,
+                };
+                shape_result_for_protocol_version(result, protocol_version.as_ref())
             }
             ClientRequest::GetPromptRequest(request) => {
                 if self.prompt_router.has_route(request.params.name.as_ref()) {
@@ -211,15 +244,39 @@ where
             }
             ClientRequest::ListPromptsRequest(request) => {
                 validate_request_meta(self, &context, false)?;
-                reject_cursor(request.params.as_ref())?;
-                let prompts = self.prompt_router.list_all();
-                shape_result_for_protocol_version(
-                    Ok(ServerResult::ListPromptsResult(ListPromptsResult {
-                        prompts,
-                        ..Default::default()
-                    })),
-                    protocol_version.as_ref(),
-                )
+                // A `prompts/get` the router has no route for goes to the wrapped
+                // handler, so its prompts are listed too. The routed ones lead the
+                // first page; any cursor is the handler's.
+                let routed = self.prompt_router.list_all();
+                let params = request.params.clone();
+                let first_page = params.as_ref().is_none_or(|params| params.cursor.is_none());
+                let result = match self
+                    .service
+                    .handle_request(ClientRequest::ListPromptsRequest(request), context)
+                    .await
+                {
+                    Ok(ServerResult::ListPromptsResult(mut result)) => {
+                        // A routed name is served by the router, never by the handler.
+                        result
+                            .prompts
+                            .retain(|prompt| !self.prompt_router.has_route(&prompt.name));
+                        if first_page {
+                            result.prompts.splice(0..0, routed);
+                        }
+                        Ok(ServerResult::ListPromptsResult(result))
+                    }
+                    // The handler serves no prompts: the routed ones are the whole list.
+                    Err(error) if error.code == ErrorCode::METHOD_NOT_FOUND => {
+                        reject_cursor(params.as_ref()).map(|()| {
+                            ServerResult::ListPromptsResult(ListPromptsResult {
+                                prompts: routed,
+                                ..Default::default()
+                            })
+                        })
+                    }
+                    other => other,
+                };
+                shape_result_for_protocol_version(result, protocol_version.as_ref())
             }
             rest => self.service.handle_request(rest, context).await,
         }
