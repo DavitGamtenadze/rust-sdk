@@ -96,6 +96,7 @@ pub fn prompt(attr: TokenStream, input: TokenStream) -> syn::Result<TokenStream>
             // Generate arguments from the type's schema with caching
             syn::parse2::<Expr>(quote! {
                 rmcp::handler::server::prompt::cached_arguments_from_schema::<#params_ty>()
+                    .map(rmcp::handler::server::prompt::sort_arguments_by_declared_fields::<#params_ty>)
             })?
         } else {
             // No arguments

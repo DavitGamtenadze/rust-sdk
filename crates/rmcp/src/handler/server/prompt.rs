@@ -381,3 +381,62 @@ pub fn cached_arguments_from_schema<T: schemars::JsonSchema + std::any::Any>()
         None
     }
 }
+
+/// Reorders prompt arguments derived from a schema to match the order in
+/// which `T` declares its fields.
+///
+/// The schema stores properties in a sorted map, so
+/// [`cached_arguments_from_schema`] lists arguments alphabetically. Clients
+/// show prompt arguments in list order, so this restores declaration order
+/// using the field names that `T`'s `Deserialize` implementation reports.
+/// Arguments whose names are not declared fields (for example ones that come
+/// from a flattened struct) keep their relative order and go last.
+#[doc(hidden)]
+pub fn sort_arguments_by_declared_fields<T: DeserializeOwned>(
+    mut arguments: Vec<crate::model::PromptArgument>,
+) -> Vec<crate::model::PromptArgument> {
+    if let Some(fields) = declared_struct_fields::<T>() {
+        arguments.sort_by_key(|argument| {
+            fields
+                .iter()
+                .position(|field| *field == argument.name)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    arguments
+}
+
+/// The field names `T` passes to `Deserializer::deserialize_struct`, if any.
+fn declared_struct_fields<T: DeserializeOwned>() -> Option<&'static [&'static str]> {
+    use serde::de::{Deserializer, Error as _, Visitor, value::Error};
+
+    struct FieldProbe<'a>(&'a mut Option<&'static [&'static str]>);
+
+    impl<'de> Deserializer<'de> for FieldProbe<'_> {
+        type Error = Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Error> {
+            Err(Error::custom("not a struct"))
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Error> {
+            *self.0 = Some(fields);
+            Err(Error::custom("field probe"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut fields = None;
+    let _ = T::deserialize(FieldProbe(&mut fields));
+    fields
+}
