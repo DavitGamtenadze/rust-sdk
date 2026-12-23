@@ -6,10 +6,10 @@
 use std::sync::Arc;
 
 use rmcp::{
-    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    ErrorData, RoleServer, ServerHandler, ServiceError, ServiceExt,
     handler::server::router::{Router, prompt::PromptRoute, tool::ToolRoute},
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
         GetPromptRequestParams, GetPromptResponse, GetPromptResult, ListPromptsResult,
         ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage, Role, ServerCapabilities,
         ServerConfig, Tool,
@@ -178,4 +178,49 @@ async fn tools_of_the_wrapped_handler_are_listed_when_calls_are_forwarded() {
         ["handler-tool", "router-tool"],
         "tools/list must show every tool that tools/call serves"
     );
+}
+
+/// A handler that declares prompts and tools but keeps the default lists.
+struct HandlerWithDefaultLists;
+
+impl ServerHandler for HandlerWithDefaultLists {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_prompts()
+                .enable_tools()
+                .build(),
+        )
+    }
+}
+
+/// The default lists have one page, so a cursor the server never issued is an
+/// error, also when the router forwards the list request.
+#[tokio::test]
+async fn unissued_cursor_is_rejected_by_default_lists() {
+    let mut router = Router::new(HandlerWithDefaultLists);
+    router.tool_router.transparent_when_not_found = true;
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let server = router.serve(server_transport).await.unwrap();
+        let _ = server.waiting().await;
+    });
+    let client = ().serve(client_transport).await.unwrap();
+
+    let request =
+        || Some(PaginatedRequestParams::default().with_cursor(Some("never-issued".into())));
+    let prompts = client.list_prompts(request()).await.map(|_| ());
+    let tools = client.list_tools(request()).await.map(|_| ());
+    let first_page = client.list_prompts(None).await;
+    client.cancel().await.unwrap();
+
+    for (method, result) in [("prompts/list", prompts), ("tools/list", tools)] {
+        match result {
+            Err(ServiceError::McpError(error)) => {
+                assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{method}")
+            }
+            other => panic!("{method} must reject the cursor, got {other:?}"),
+        }
+    }
+    assert!(first_page.unwrap().prompts.is_empty());
 }
